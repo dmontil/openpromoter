@@ -229,6 +229,10 @@ Commissions are calculated on the amount before tax. A full refund reverses the 
 - **Remote MCP server** at `/mcp` on your OpenPromoter URL (`https://app.openpromoter.com/mcp` on Cloud). Claude, ChatGPT and other apps connect with a sign-in. OpenPromoter is listed in [Claude's connector directory](https://claude.ai/directory/openpromoter). You pick the workspace and whether the app can make changes.
 - **Agent skill:** `npx -y openpromoter-cli skill` installs an "add an affiliate program" skill for Claude Code, Codex and Cursor. Any other coding agent works with the [one-prompt install](https://openpromoter.com/docs/agent-skill/).
 
+- **Glama listing:** browse the tools, check the quality score and try the server in the browser at [Glama](https://glama.ai/mcp/servers/openpromoter/openpromoter).
+
+[![OpenPromoter MCP server](https://glama.ai/mcp/servers/openpromoter/openpromoter/badges/score.svg)](https://glama.ai/mcp/servers/openpromoter/openpromoter)
+
 ```json
 {
   "mcpServers": {
