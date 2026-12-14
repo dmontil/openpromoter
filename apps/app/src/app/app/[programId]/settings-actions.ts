@@ -708,10 +708,11 @@ export async function connectPayoutProviderAction(
         provider,
         mode: "api_key",
         secretEnc: encrypt(value),
+        livemode: secret.sandbox !== "on",
       })
       .onConflictDoUpdate({
         target: [billingConnection.workspaceId, billingConnection.provider],
-        set: { secretEnc: encrypt(value) },
+        set: { secretEnc: encrypt(value), livemode: secret.sandbox !== "on" },
       });
     await db()
       .update(program)

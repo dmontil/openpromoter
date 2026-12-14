@@ -19,7 +19,8 @@ export default async function IntegrationsPage({ params }: { params: Promise<{ p
     return x
       ? {
           connected: true,
-          webhook: !!x.webhookSecretEnc || x.mode === "oauth",
+          // payout providers send money and need no webhook
+          webhook: !!x.webhookSecretEnc || x.mode === "oauth" || k === "paypal" || k === "wise",
           livemode: x.livemode,
           importedAt: x.importedAt?.toISOString() ?? null,
           lastEventAt: x.lastEventAt?.toISOString() ?? null,
