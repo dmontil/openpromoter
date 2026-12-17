@@ -239,6 +239,13 @@
       "when": 1796992136683,
       "tag": "0033_flawless_zombie",
       "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "7",
+      "when": 1797542330304,
+      "tag": "0034_solid_kronos",
+      "breakpoints": true
     }
   ]
 }

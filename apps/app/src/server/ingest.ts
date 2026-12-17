@@ -8,6 +8,7 @@ import {
   partner,
   partnerGroup,
   processedEvent,
+  processedPayment,
   program,
   promoCode,
   referral,
@@ -446,7 +447,7 @@ async function handlePayment(
   ev: Extract<BillingEvent, { type: "payment" }>,
   test = false,
 ): Promise<string[]> {
-  const r = await resolveReferral(
+  const resolved = await resolveReferral(
     tx,
     programs,
     ev.customerId,
@@ -457,7 +458,7 @@ async function handlePayment(
     },
     test,
   );
-  if (!r) {
+  if (!resolved) {
     await tx
       .insert(parkedPayment)
       .values({
@@ -471,10 +472,19 @@ async function handlePayment(
       .onConflictDoNothing();
     return ["no partner yet; kept for two days"];
   }
+  // Serialize all payments for this customer before reading its payment count.
+  const [r] = await tx.select().from(referral).where(eq(referral.id, resolved.id)).for("update");
+  if (!r) throw new Error("Referral disappeared while processing payment");
   const prog = programs.find((p) => p.id === r.programId)!;
   // a billing account that also sells other products: only the listed ones earn (and count as this program's revenue)
   if (prog.onlyListedProducts && prog.productRates.length && !productRateFor(prog.productRates, ev))
     return ["not one of the program's products; no commission"];
+  const [newPayment] = await tx
+    .insert(processedPayment)
+    .values({ workspaceId: prog.workspaceId, provider, paymentId: ev.paymentId })
+    .onConflictDoNothing()
+    .returning();
+  if (!newPayment) return ["duplicate payment"];
   const [p] = await tx.select().from(partner).where(eq(partner.id, r.partnerId));
   if (!p) return [];
   const group = p.groupId

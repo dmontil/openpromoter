@@ -234,6 +234,18 @@ export const processedEvent = pgTable(
   (t) => [primaryKey({ columns: [t.workspaceId, t.provider, t.eventId] })],
 );
 
+/** Payments already applied, independent of the delivery event and commission eligibility. */
+export const processedPayment = pgTable(
+  "processed_payment",
+  {
+    workspaceId: text("workspace_id").notNull(),
+    provider: text("provider").notNull(),
+    paymentId: text("payment_id").notNull(),
+    processedAt: created(),
+  },
+  (t) => [primaryKey({ columns: [t.workspaceId, t.provider, t.paymentId] })],
+);
+
 /**
  * A charge or payment id that pays an invoice, from Stripe's invoice_payment.paid. Kept when it arrives
  * before the invoice's commission so refunds and disputes on that charge still map back.

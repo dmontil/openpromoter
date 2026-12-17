@@ -1,6 +1,10 @@
 packages:
   - apps/*
   - packages/*
+overrides:
+  cross-spawn@<7.1.1: '>=7.1.1'
+  vite: '>=8.3.7'
+  esbuild@<=0.24.2: '>=0.25.0'
 onlyBuiltDependencies:
   - esbuild
   - sharp

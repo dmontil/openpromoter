@@ -106,6 +106,56 @@ describe("click → checkout → invoice → commission", () => {
       .from(commission)
       .where(and(eq(commission.partnerId, s.partner.id), eq(commission.kind, "sale")));
     expect(rows).toHaveLength(1);
+    const [after] = await db().select().from(referral).where(eq(referral.externalCustomerId, "cus_B"));
+    expect(after).toMatchObject({ paidInvoices: 1, revenue: 10000 });
+  });
+
+  it("only awards one commission for distinct payments in a one-time program", async () => {
+    const s = await setup({ commissionDuration: "once" });
+    const customer = `cus_once_${Math.random()}`;
+    await ingest(
+      s.ws.id,
+      "stripe",
+      evt([
+        payment(customer, {
+          paymentId: `in_first_${customer}`,
+          attribution: { metadata: { op_click: s.click.clickId } },
+        }),
+      ]),
+    );
+    await ingest(s.ws.id, "stripe", evt([payment(customer, { paymentId: `in_second_${customer}` })]));
+    const rows = await db().select().from(commission).where(eq(commission.partnerId, s.partner.id));
+    expect(rows.filter((row) => row.kind === "sale")).toHaveLength(1);
+    const [after] = await db().select().from(referral).where(eq(referral.externalCustomerId, customer));
+    expect(after).toMatchObject({ paidInvoices: 2, revenue: 20000 });
+  });
+
+  it.skipIf(!process.env.TEST_DATABASE_URL)("serializes concurrent payments on PostgreSQL", async () => {
+    const s = await setup({ commissionDuration: "once" });
+    const customer = `cus_race_${Math.random()}`;
+    await ingest(
+      s.ws.id,
+      "stripe",
+      evt([
+        {
+          type: "customer",
+          customerId: customer,
+          email: null,
+          name: null,
+          attribution: { metadata: { op_click: s.click.clickId } },
+          createdAt: new Date(),
+        },
+      ]),
+    );
+    await Promise.all(
+      Array.from({ length: 8 }, (_, i) =>
+        ingest(s.ws.id, "stripe", evt([payment(customer, { paymentId: `in_${customer}_${i}` })])),
+      ),
+    );
+    const rows = await db().select().from(commission).where(eq(commission.partnerId, s.partner.id));
+    expect(rows.filter((row) => row.kind === "sale")).toHaveLength(1);
+    const [after] = await db().select().from(referral).where(eq(referral.externalCustomerId, customer));
+    expect(after).toMatchObject({ paidInvoices: 8, revenue: 80000 });
   });
 
   it("ignores customers nobody referred", async () => {
