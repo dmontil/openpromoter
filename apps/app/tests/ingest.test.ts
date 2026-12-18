@@ -261,6 +261,53 @@ describe("click → checkout → invoice → commission", () => {
     }
   });
 
+  it("keeps WLS review after a won dispute and reverses a refunded sale", async () => {
+    process.env.WLS_REFERRALS_STRICT = "true";
+    try {
+      const s = await setup({ commissionDuration: "once" });
+      const customer = `cus_wls_refund_${Math.random()}`;
+      const chargeId = `ch_${customer}`;
+      await ingest(
+        s.ws.id,
+        "stripe",
+        evt([
+          {
+            type: "checkout",
+            customerId: customer,
+            email: null,
+            name: null,
+            subscriptionId: null,
+            attribution: {
+              metadata: { op_click: s.click.clickId, wls_tenant: "sb-refund", wls_referral_eligible: "1" },
+            },
+          },
+        ]),
+      );
+      await ingest(s.ws.id, "stripe", evt([payment(customer, { chargeIds: [chargeId] })]));
+      await ingest(
+        s.ws.id,
+        "stripe",
+        evt([{ type: "dispute", chargeId, disputeId: "dp_wls", status: "opened" }]),
+      );
+      await ingest(
+        s.ws.id,
+        "stripe",
+        evt([{ type: "dispute", chargeId, disputeId: "dp_wls", status: "won" }]),
+      );
+      const [sale] = await db().select().from(commission).where(eq(commission.partnerId, s.partner.id));
+      expect(sale?.status).toBe("held");
+      await ingest(
+        s.ws.id,
+        "stripe",
+        evt([{ type: "refund", chargeId, refundKey: "refund_wls", refunded: 10000, charged: 10000 }]),
+      );
+      const [after] = await db().select().from(commission).where(eq(commission.id, sale!.id));
+      expect(after?.status).toBe("reversed");
+    } finally {
+      delete process.env.WLS_REFERRALS_STRICT;
+    }
+  });
+
   it("WLS test commissions cannot consume a live commission claim", async () => {
     process.env.WLS_REFERRALS_STRICT = "true";
     try {
