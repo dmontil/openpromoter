@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TURBO_TELEMETRY_DISABLED: "1"
+      # Placeholders so Next.js can collect route config and tests can import
+      # the db module; nothing connects to them.
+      DATABASE_URL: postgres://ci:ci@localhost:5432/ci
+      APP_URL: http://localhost:3000
+      BETTER_AUTH_SECRET: ci-placeholder-secret-ci-placeholder
+      ENCRYPTION_KEY: "0000000000000000000000000000000000000000000000000000000000000000"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm lint
+      - run: pnpm exec turbo run typecheck build test --env-mode=loose
+      - name: Dependency audit (fails on high/critical)
+        run: pnpm audit --audit-level=high
