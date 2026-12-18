@@ -246,6 +246,31 @@ export const processedPayment = pgTable(
   (t) => [primaryKey({ columns: [t.workspaceId, t.provider, t.paymentId] })],
 );
 
+/** WLS Stripe customers are bound to an identity supplied in trusted Stripe metadata. */
+export const wlsCustomerIdentity = pgTable(
+  "wls_customer_identity",
+  {
+    workspaceId: text("workspace_id").notNull(),
+    provider: text("provider").notNull(),
+    customerId: text("customer_id").notNull(),
+    tenantId: text("tenant_id").notNull(),
+    test: boolean("test").notNull().default(false),
+  },
+  (t) => [primaryKey({ columns: [t.workspaceId, t.provider, t.customerId, t.test] })],
+);
+
+/** One one-time referral commission per WLS identity, including multiple Stripe customers. */
+export const wlsCommissionClaim = pgTable(
+  "wls_commission_claim",
+  {
+    workspaceId: text("workspace_id").notNull(),
+    tenantId: text("tenant_id").notNull(),
+    paymentId: text("payment_id").notNull(),
+    test: boolean("test").notNull().default(false),
+  },
+  (t) => [primaryKey({ columns: [t.workspaceId, t.tenantId, t.test] })],
+);
+
 /**
  * A charge or payment id that pays an invoice, from Stripe's invoice_payment.paid. Kept when it arrives
  * before the invoice's commission so refunds and disputes on that charge still map back.

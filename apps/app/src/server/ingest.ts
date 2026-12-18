@@ -12,6 +12,8 @@ import {
   program,
   promoCode,
   referral,
+  wlsCommissionClaim,
+  wlsCustomerIdentity,
 } from "@openpromoter/db";
 import { and, desc, eq, gte, inArray, isNull, like, lt, sql } from "drizzle-orm";
 import { createId } from "@/lib/id";
@@ -73,6 +75,9 @@ async function handle(
     case "customer":
     case "checkout": {
       if (!ev.customerId) return [];
+      if (process.env.WLS_REFERRALS_STRICT === "true") {
+        await wlsIdentity(tx, programs[0]!.workspaceId, provider, ev.customerId, ev.attribution, test);
+      }
       const r = await resolveReferral(
         tx,
         programs,
@@ -412,6 +417,38 @@ export async function afterNewReferral(
 type PaymentEvent = Extract<BillingEvent, { type: "payment" }>;
 const PARK_MS = 2 * DAY;
 
+async function wlsIdentity(
+  tx: Tx,
+  workspaceId: string,
+  provider: Provider,
+  customerId: string,
+  attribution: Attribution,
+  test: boolean,
+): Promise<string | null> {
+  const tenantId = attribution.metadata?.wls_tenant;
+  if (tenantId && /^sb-[A-Za-z0-9_-]{1,125}$/.test(tenantId)) {
+    await tx
+      .insert(wlsCustomerIdentity)
+      .values({ workspaceId, provider, customerId, tenantId, test })
+      .onConflictDoNothing();
+  }
+  const [stored] = await tx
+    .select()
+    .from(wlsCustomerIdentity)
+    .where(
+      and(
+        eq(wlsCustomerIdentity.workspaceId, workspaceId),
+        eq(wlsCustomerIdentity.provider, provider),
+        eq(wlsCustomerIdentity.customerId, customerId),
+        eq(wlsCustomerIdentity.test, test),
+      ),
+    );
+  if (stored && tenantId && stored.tenantId !== tenantId) {
+    throw new Error("Conflicting WLS identity for billing customer");
+  }
+  return stored?.tenantId ?? null;
+}
+
 /** Book payments that arrived before the event that names their partner. */
 async function bookParked(tx: Tx, provider: Provider, programs: Program[], customerId: string) {
   const workspaceId = programs[0]!.workspaceId;
@@ -447,6 +484,24 @@ async function handlePayment(
   ev: Extract<BillingEvent, { type: "payment" }>,
   test = false,
 ): Promise<string[]> {
+  const identity =
+    process.env.WLS_REFERRALS_STRICT === "true"
+      ? await wlsIdentity(tx, programs[0]!.workspaceId, provider, ev.customerId, ev.attribution, test)
+      : null;
+  if (process.env.WLS_REFERRALS_STRICT === "true" && !identity) {
+    await tx
+      .insert(parkedPayment)
+      .values({
+        workspaceId: programs[0]!.workspaceId,
+        provider,
+        paymentId: ev.paymentId,
+        customerId: ev.customerId,
+        event: JSON.parse(JSON.stringify(ev)),
+        test,
+      })
+      .onConflictDoNothing();
+    return ["no WLS identity yet; kept for two days"];
+  }
   const resolved = await resolveReferral(
     tx,
     programs,
@@ -500,6 +555,10 @@ async function handlePayment(
   const rate = saleRate(ev, prog.currency, await ecbRates(tx));
   const inProgram = Math.round(ev.amount * (rate ?? 1));
   const plan = resolvePlan(prog, group, p.commissionOverride, productRateFor(prog.productRates, ev));
+  if (process.env.WLS_REFERRALS_STRICT === "true") {
+    plan.duration = "once";
+    plan.after = null;
+  }
   // a fixed commission is an amount in the program's currency, whatever the customer paid in
   const fixedOther = plan.type !== "percent" && ev.currency.toLowerCase() !== prog.currency.toLowerCase();
   const result = computeCommission(
@@ -529,6 +588,15 @@ async function handlePayment(
     .where(eq(referral.id, r.id));
 
   if (!result.eligible) return [`no commission: ${result.reason}`];
+
+  if (identity && plan.duration === "once") {
+    const [claim] = await tx
+      .insert(wlsCommissionClaim)
+      .values({ workspaceId: prog.workspaceId, tenantId: identity, paymentId: ev.paymentId, test })
+      .onConflictDoNothing()
+      .returning();
+    if (!claim) return ["no commission: WLS identity already has a one-time commission"];
+  }
 
   const risk = scoreReferral(p, r);
   const hold =

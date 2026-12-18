@@ -246,6 +246,13 @@
       "when": 1797542330304,
       "tag": "0034_solid_kronos",
       "breakpoints": true
+    },
+    {
+      "idx": 35,
+      "version": "7",
+      "when": 1797578571029,
+      "tag": "0035_hard_corsair",
+      "breakpoints": true
     }
   ]
 }
