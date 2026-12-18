@@ -9,6 +9,7 @@ import { stripeClient } from "./billing/stripe";
 import { db } from "./db";
 import { enqueue } from "./jobs";
 import { payableBalances, unpaidApproved } from "./ledger";
+import { requireWlsHumanApproval } from "./wls-human-approval";
 
 type Payout = typeof payout.$inferSelect;
 type Partner = typeof partner.$inferSelect;
@@ -84,6 +85,7 @@ export async function approvePayouts(
   opts: { limit?: number } = {},
 ): Promise<{ id: string; status: string; error?: string }[]> {
   if (actor.type !== "user") throw new PayoutError("Only a signed-in team member can approve payouts");
+  await requireWlsHumanApproval(programId, actor);
   let spent = 0;
   const rows = await db()
     .select()
@@ -149,6 +151,7 @@ export async function approvePayouts(
 /** Mark a manual payout as paid outside OpenPromoter (bank transfer, etc). */
 export async function markPaid(programId: string, id: string, actor: Actor, reference?: string) {
   if (actor.type !== "user") throw new PayoutError("Only a signed-in team member can mark payouts paid");
+  await requireWlsHumanApproval(programId, actor);
   const [po] = await db()
     .select()
     .from(payout)

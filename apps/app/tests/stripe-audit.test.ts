@@ -56,6 +56,48 @@ const sales = (programId: string) =>
     .where(and(eq(commission.programId, programId), eq(commission.kind, "sale")));
 
 describe("event order", () => {
+  it("attributes a WLS pack when its invoice arrives before checkout", async () => {
+    process.env.WLS_REFERRALS_STRICT = "true";
+    try {
+      const s = await setup({ commissionDuration: "once" });
+      const customer = `cus_wls_${Math.random()}`;
+      const invoice = await normalizeStripe(
+        stripeEvt("invoice.paid", {
+          id: `in_${customer}`,
+          customer,
+          currency: "eur",
+          amount_paid: 1210,
+          total_taxes: [{ amount: 210 }],
+          payment_intent: `pi_${customer}`,
+          created: 1_800_000_000,
+          lines: { data: [] },
+        }),
+      );
+      await ingest(s.ws.id, "stripe", invoice);
+      expect(await sales(s.program.id)).toHaveLength(0);
+      const checkout = await normalizeStripe(
+        stripeEvt("checkout.session.completed", {
+          id: `cs_${customer}`,
+          customer,
+          mode: "payment",
+          payment_status: "paid",
+          invoice: `in_${customer}`,
+          client_reference_id: "sb-wls-test",
+          metadata: { wls_tenant: "sb-wls-test", wls_referral_eligible: "1", op_ref: s.partner.code },
+          customer_details: { email: "buyer@example.test" },
+        }),
+      );
+      await ingest(s.ws.id, "stripe", checkout);
+      const rows = await sales(s.program.id);
+      expect(rows).toHaveLength(1);
+      expect(rows[0]?.status).toBe("held");
+      expect(rows[0]?.amount).toBe(100);
+      expect(rows[0]?.sourceKey).toBe(`stripe:in_${customer}`);
+    } finally {
+      delete process.env.WLS_REFERRALS_STRICT;
+    }
+  });
+
   it("books the first invoice when invoice.paid comes before checkout.session.completed", async () => {
     const s = await setup();
     await ingest(s.ws.id, "stripe", evt([payment("cus_O", { paymentId: "in_first" })]));

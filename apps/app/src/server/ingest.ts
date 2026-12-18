@@ -8,9 +8,12 @@ import {
   partner,
   partnerGroup,
   processedEvent,
+  processedPayment,
   program,
   promoCode,
   referral,
+  wlsCommissionClaim,
+  wlsCustomerIdentity,
 } from "@openpromoter/db";
 import { and, desc, eq, gte, inArray, isNull, like, lt, sql } from "drizzle-orm";
 import { createId } from "@/lib/id";
@@ -72,6 +75,9 @@ async function handle(
     case "customer":
     case "checkout": {
       if (!ev.customerId) return [];
+      if (process.env.WLS_REFERRALS_STRICT === "true") {
+        await wlsIdentity(tx, programs[0]!.workspaceId, provider, ev.customerId, ev.attribution, test);
+      }
       const r = await resolveReferral(
         tx,
         programs,
@@ -361,7 +367,7 @@ export async function afterNewReferral(
       })
       .onConflictDoNothing();
   }
-  if (prog.leadCommission > 0 && p.status === "approved") {
+  if (process.env.WLS_REFERRALS_STRICT !== "true" && prog.leadCommission > 0 && p.status === "approved") {
     await tx
       .insert(commission)
       .values({
@@ -388,12 +394,14 @@ export async function afterNewReferral(
       .onConflictDoNothing();
   }
   await tx.update(partner).set({ lastActiveAt: new Date() }).where(eq(partner.id, p.id));
-  await enqueue(
-    "campaigns.evaluate",
-    { programId: prog.id, partnerId: p.id, trigger: "signup", held: !!opts.browser },
-    {},
-    tx,
-  );
+  if (process.env.WLS_REFERRALS_STRICT !== "true") {
+    await enqueue(
+      "campaigns.evaluate",
+      { programId: prog.id, partnerId: p.id, trigger: "signup", held: !!opts.browser },
+      {},
+      tx,
+    );
+  }
   await enqueue(
     "events.emit",
     {
@@ -410,6 +418,42 @@ export async function afterNewReferral(
 
 type PaymentEvent = Extract<BillingEvent, { type: "payment" }>;
 const PARK_MS = 2 * DAY;
+
+async function wlsIdentity(
+  tx: Tx,
+  workspaceId: string,
+  provider: Provider,
+  customerId: string,
+  attribution: Attribution,
+  test: boolean,
+): Promise<string | null> {
+  const tenantId = attribution.metadata?.wls_tenant;
+  if (
+    attribution.metadata?.wls_referral_eligible === "1" &&
+    tenantId &&
+    /^sb-[A-Za-z0-9_-]{1,125}$/.test(tenantId)
+  ) {
+    await tx
+      .insert(wlsCustomerIdentity)
+      .values({ workspaceId, provider, customerId, tenantId, test })
+      .onConflictDoNothing();
+  }
+  const [stored] = await tx
+    .select()
+    .from(wlsCustomerIdentity)
+    .where(
+      and(
+        eq(wlsCustomerIdentity.workspaceId, workspaceId),
+        eq(wlsCustomerIdentity.provider, provider),
+        eq(wlsCustomerIdentity.customerId, customerId),
+        eq(wlsCustomerIdentity.test, test),
+      ),
+    );
+  if (stored && tenantId && stored.tenantId !== tenantId) {
+    throw new Error("Conflicting WLS identity for billing customer");
+  }
+  return stored?.tenantId ?? null;
+}
 
 /** Book payments that arrived before the event that names their partner. */
 async function bookParked(tx: Tx, provider: Provider, programs: Program[], customerId: string) {
@@ -446,7 +490,25 @@ async function handlePayment(
   ev: Extract<BillingEvent, { type: "payment" }>,
   test = false,
 ): Promise<string[]> {
-  const r = await resolveReferral(
+  const identity =
+    process.env.WLS_REFERRALS_STRICT === "true"
+      ? await wlsIdentity(tx, programs[0]!.workspaceId, provider, ev.customerId, ev.attribution, test)
+      : null;
+  if (process.env.WLS_REFERRALS_STRICT === "true" && !identity) {
+    await tx
+      .insert(parkedPayment)
+      .values({
+        workspaceId: programs[0]!.workspaceId,
+        provider,
+        paymentId: ev.paymentId,
+        customerId: ev.customerId,
+        event: JSON.parse(JSON.stringify(ev)),
+        test,
+      })
+      .onConflictDoNothing();
+    return ["no WLS identity yet; kept for two days"];
+  }
+  const resolved = await resolveReferral(
     tx,
     programs,
     ev.customerId,
@@ -457,7 +519,7 @@ async function handlePayment(
     },
     test,
   );
-  if (!r) {
+  if (!resolved) {
     await tx
       .insert(parkedPayment)
       .values({
@@ -471,10 +533,19 @@ async function handlePayment(
       .onConflictDoNothing();
     return ["no partner yet; kept for two days"];
   }
+  // Serialize all payments for this customer before reading its payment count.
+  const [r] = await tx.select().from(referral).where(eq(referral.id, resolved.id)).for("update");
+  if (!r) throw new Error("Referral disappeared while processing payment");
   const prog = programs.find((p) => p.id === r.programId)!;
   // a billing account that also sells other products: only the listed ones earn (and count as this program's revenue)
   if (prog.onlyListedProducts && prog.productRates.length && !productRateFor(prog.productRates, ev))
     return ["not one of the program's products; no commission"];
+  const [newPayment] = await tx
+    .insert(processedPayment)
+    .values({ workspaceId: prog.workspaceId, provider, paymentId: ev.paymentId })
+    .onConflictDoNothing()
+    .returning();
+  if (!newPayment) return ["duplicate payment"];
   const [p] = await tx.select().from(partner).where(eq(partner.id, r.partnerId));
   if (!p) return [];
   const group = p.groupId
@@ -490,6 +561,12 @@ async function handlePayment(
   const rate = saleRate(ev, prog.currency, await ecbRates(tx));
   const inProgram = Math.round(ev.amount * (rate ?? 1));
   const plan = resolvePlan(prog, group, p.commissionOverride, productRateFor(prog.productRates, ev));
+  if (process.env.WLS_REFERRALS_STRICT === "true") {
+    plan.type = "percent";
+    plan.value = 1000;
+    plan.duration = "once";
+    plan.after = null;
+  }
   // a fixed commission is an amount in the program's currency, whatever the customer paid in
   const fixedOther = plan.type !== "percent" && ev.currency.toLowerCase() !== prog.currency.toLowerCase();
   const result = computeCommission(
@@ -502,7 +579,7 @@ async function handlePayment(
       firstPaidAt: r.convertedAt,
       priorPayments: r.paidInvoices,
     },
-    campaigns,
+    process.env.WLS_REFERRALS_STRICT === "true" ? [] : campaigns,
     p.groupId,
   );
 
@@ -520,15 +597,26 @@ async function handlePayment(
 
   if (!result.eligible) return [`no commission: ${result.reason}`];
 
+  if (identity && plan.duration === "once") {
+    const [claim] = await tx
+      .insert(wlsCommissionClaim)
+      .values({ workspaceId: prog.workspaceId, tenantId: identity, paymentId: ev.paymentId, test })
+      .onConflictDoNothing()
+      .returning();
+    if (!claim) return ["no commission: WLS identity already has a one-time commission"];
+  }
+
   const risk = scoreReferral(p, r);
   const hold =
-    risk.score >= prog.fraudHoldScore
-      ? `Risk score ${risk.score}: ${risk.reasons.join(", ") || "partner risk"}`
-      : p.status !== "approved"
-        ? `Partner is ${p.status}`
-        : r.browserLead && prog.holdBrowserLeads
-          ? "The signup was reported by the browser script and the checkout didn't carry the partner's click. Approve it once you know this customer came from the partner."
-          : null;
+    plan.duration === "once"
+      ? "Verify the customer's first paid transaction and tax before releasing this one-time commission. Payments can arrive out of order."
+      : risk.score >= prog.fraudHoldScore
+        ? `Risk score ${risk.score}: ${risk.reasons.join(", ") || "partner risk"}`
+        : p.status !== "approved"
+          ? `Partner is ${p.status}`
+          : r.browserLead && prog.holdBrowserLeads
+            ? "The signup was reported by the browser script and the checkout didn't carry the partner's click. Approve it once you know this customer came from the partner."
+            : null;
   const [c] = await tx
     .insert(commission)
     .values({
@@ -571,17 +659,19 @@ async function handlePayment(
     );
   await addChargeAliases(tx, c, [...ev.chargeIds.slice(1), ...early.map((l) => l.chargeId)]);
   await tx.update(partner).set({ lastActiveAt: new Date() }).where(eq(partner.id, p.id));
-  await enqueue(
-    "campaigns.evaluate",
-    {
-      programId: prog.id,
-      partnerId: p.id,
-      trigger: r.paidInvoices === 0 ? "first_sale" : "sale",
-      saleId: c.id,
-    },
-    {},
-    tx,
-  );
+  if (process.env.WLS_REFERRALS_STRICT !== "true") {
+    await enqueue(
+      "campaigns.evaluate",
+      {
+        programId: prog.id,
+        partnerId: p.id,
+        trigger: r.paidInvoices === 0 ? "first_sale" : "sale",
+        saleId: c.id,
+      },
+      {},
+      tx,
+    );
+  }
   await enqueue("tiers.evaluate", { programId: prog.id, partnerId: p.id }, {}, tx);
   await enqueue(
     "events.emit",
@@ -601,7 +691,7 @@ async function handlePayment(
     tx,
   );
   await enqueue("notify.commission", { commissionId: c.id }, {}, tx);
-  const ov = await bookOverride(tx, prog, p, r, c);
+  const ov = process.env.WLS_REFERRALS_STRICT === "true" ? null : await bookOverride(tx, prog, p, r, c);
   // a refund or dispute that came in before this payment applies now
   const late = await replayChargeEvents(tx, provider, programs, [
     c.externalChargeId ?? "",

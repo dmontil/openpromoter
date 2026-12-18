@@ -6,6 +6,7 @@ import { type Actor, audit } from "./audit";
 import { type AppDb, db, type Tx } from "./db";
 import { holdBounties, releaseBounties, reverseFor } from "./ingest";
 import { enqueue } from "./jobs";
+import { requireWlsHumanApproval } from "./wls-human-approval";
 
 export const SUB_HELD = "Sub-partner commission held";
 
@@ -72,7 +73,15 @@ async function confirmSales(rows: (typeof commission.$inferSelect)[]) {
   // milestones and tiers leave held sales out, so a released sale may now earn one
   await Promise.all(
     [...new Map(sales.map((x) => [x.partnerId, x])).values()].flatMap((s) => [
-      enqueue("campaigns.evaluate", { programId: s.programId, partnerId: s.partnerId, trigger: "sale" }),
+      ...(process.env.WLS_REFERRALS_STRICT === "true"
+        ? []
+        : [
+            enqueue("campaigns.evaluate", {
+              programId: s.programId,
+              partnerId: s.partnerId,
+              trigger: "sale",
+            }),
+          ]),
       enqueue("tiers.evaluate", { programId: s.programId, partnerId: s.partnerId }),
     ]),
   );
@@ -165,6 +174,7 @@ export async function holdCommissions(programId: string, ids: string[], reason: 
 
 /** Releases held commissions: back to pending if still inside the hold window, else approved. */
 export async function releaseCommissions(programId: string, ids: string[], actor: Actor) {
+  await requireWlsHumanApproval(programId, actor);
   const now = new Date();
   const rows = await db()
     .update(commission)
@@ -206,6 +216,7 @@ export async function releaseCommissions(programId: string, ids: string[], actor
 
 /** Founder approves early (skips the rest of the hold period). */
 export async function approveCommissions(programId: string, ids: string[], actor: Actor) {
+  await requireWlsHumanApproval(programId, actor);
   const rows = await db()
     .update(commission)
     .set({ status: "approved", heldReason: null, updatedAt: new Date() })

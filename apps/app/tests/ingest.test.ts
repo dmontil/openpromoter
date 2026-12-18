@@ -106,7 +106,320 @@ describe("click → checkout → invoice → commission", () => {
       .from(commission)
       .where(and(eq(commission.partnerId, s.partner.id), eq(commission.kind, "sale")));
     expect(rows).toHaveLength(1);
+    const [after] = await db().select().from(referral).where(eq(referral.externalCustomerId, "cus_B"));
+    expect(after).toMatchObject({ paidInvoices: 1, revenue: 10000 });
   });
+
+  it("only awards one commission for distinct payments in a one-time program", async () => {
+    const s = await setup({ commissionDuration: "once" });
+    const customer = `cus_once_${Math.random()}`;
+    await ingest(
+      s.ws.id,
+      "stripe",
+      evt([
+        payment(customer, {
+          paymentId: `in_first_${customer}`,
+          attribution: { metadata: { op_click: s.click.clickId } },
+        }),
+      ]),
+    );
+    await ingest(s.ws.id, "stripe", evt([payment(customer, { paymentId: `in_second_${customer}` })]));
+    const rows = await db().select().from(commission).where(eq(commission.partnerId, s.partner.id));
+    const sales = rows.filter((row) => row.kind === "sale");
+    expect(sales).toHaveLength(1);
+    expect(sales[0]).toMatchObject({ status: "held" });
+    expect(sales[0]?.heldReason).toMatch(/first paid transaction/);
+    const [after] = await db().select().from(referral).where(eq(referral.externalCustomerId, customer));
+    expect(after).toMatchObject({ paidInvoices: 2, revenue: 20000 });
+  });
+
+  it("keeps a one-time commission held if an earlier payment arrives afterwards", async () => {
+    const s = await setup({ commissionDuration: "once" });
+    const customer = `cus_out_of_order_${Math.random()}`;
+    await ingest(
+      s.ws.id,
+      "stripe",
+      evt([
+        payment(customer, {
+          paymentId: `later_${customer}`,
+          paidAt: new Date("2026-02-01T00:00:00Z"),
+          attribution: { metadata: { op_click: s.click.clickId } },
+        }),
+      ]),
+    );
+    await ingest(
+      s.ws.id,
+      "stripe",
+      evt([
+        payment(customer, {
+          paymentId: `earlier_${customer}`,
+          paidAt: new Date("2026-01-01T00:00:00Z"),
+        }),
+      ]),
+    );
+    const sales = (await db().select().from(commission).where(eq(commission.partnerId, s.partner.id))).filter(
+      (row) => row.kind === "sale",
+    );
+    expect(sales).toHaveLength(1);
+    expect(sales[0]?.status).toBe("held");
+    expect(sales[0]?.heldReason).toMatch(/first paid transaction/);
+  });
+
+  it("WLS strict mode awards at most one commission across Stripe customers", async () => {
+    process.env.WLS_REFERRALS_STRICT = "true";
+    try {
+      // Even if a program was configured with recurring commissions, WLS pays once.
+      const s = await setup({
+        commissionDuration: "lifetime",
+        commissionType: "fixed",
+        commissionValue: 3000,
+        leadCommission: 500,
+      });
+      const tenant = `sb-${Math.random().toString(36).slice(2)}`;
+      for (const customer of [`cus_first_${tenant}`, `cus_second_${tenant}`]) {
+        await ingest(
+          s.ws.id,
+          "stripe",
+          evt([
+            {
+              type: "checkout",
+              customerId: customer,
+              email: null,
+              name: null,
+              subscriptionId: null,
+              attribution: {
+                metadata: { op_click: s.click.clickId, wls_tenant: tenant, wls_referral_eligible: "1" },
+              },
+            },
+          ]),
+        );
+        await ingest(s.ws.id, "stripe", evt([payment(customer, { paymentId: `pay_${customer}` })]));
+      }
+      const rows = await db().select().from(commission).where(eq(commission.partnerId, s.partner.id));
+      expect(rows).toHaveLength(1);
+      const sales = rows.filter((row) => row.kind === "sale");
+      expect(sales).toHaveLength(1);
+      expect(sales[0]?.status).toBe("held");
+      expect(sales[0]?.amount).toBe(1000);
+    } finally {
+      delete process.env.WLS_REFERRALS_STRICT;
+    }
+  });
+
+  it("WLS strict mode parks an invoice until checkout provides its identity", async () => {
+    process.env.WLS_REFERRALS_STRICT = "true";
+    try {
+      const s = await setup({ commissionDuration: "once" });
+      const customer = `cus_park_${Math.random()}`;
+      const before = await ingest(s.ws.id, "stripe", evt([payment(customer)]));
+      expect(before.effects).toEqual(["no WLS identity yet; kept for two days"]);
+      await ingest(
+        s.ws.id,
+        "stripe",
+        evt([
+          {
+            type: "checkout",
+            customerId: customer,
+            email: null,
+            name: null,
+            subscriptionId: null,
+            attribution: {
+              metadata: {
+                op_click: s.click.clickId,
+                wls_tenant: "sb-test-identity",
+                wls_referral_eligible: "1",
+              },
+            },
+          },
+        ]),
+      );
+      const rows = await db().select().from(commission).where(eq(commission.partnerId, s.partner.id));
+      expect(rows.filter((row) => row.kind === "sale")).toHaveLength(1);
+    } finally {
+      delete process.env.WLS_REFERRALS_STRICT;
+    }
+  });
+
+  it("WLS strict mode cannot attribute a checkout without the eligibility marker", async () => {
+    process.env.WLS_REFERRALS_STRICT = "true";
+    try {
+      const s = await setup({ commissionDuration: "once" });
+      const customer = `cus_existing_${Math.random()}`;
+      await ingest(
+        s.ws.id,
+        "stripe",
+        evt([
+          {
+            type: "checkout",
+            customerId: customer,
+            email: null,
+            name: null,
+            subscriptionId: null,
+            attribution: { metadata: { op_click: s.click.clickId, wls_tenant: "sb-existing" } },
+          },
+        ]),
+      );
+      const result = await ingest(s.ws.id, "stripe", evt([payment(customer)]));
+      expect(result.effects).toEqual(["no WLS identity yet; kept for two days"]);
+      const rows = await db().select().from(commission).where(eq(commission.partnerId, s.partner.id));
+      expect(rows).toHaveLength(0);
+    } finally {
+      delete process.env.WLS_REFERRALS_STRICT;
+    }
+  });
+
+  it("keeps WLS review after a won dispute and reverses a refunded sale", async () => {
+    process.env.WLS_REFERRALS_STRICT = "true";
+    try {
+      const s = await setup({ commissionDuration: "once" });
+      const customer = `cus_wls_refund_${Math.random()}`;
+      const chargeId = `ch_${customer}`;
+      await ingest(
+        s.ws.id,
+        "stripe",
+        evt([
+          {
+            type: "checkout",
+            customerId: customer,
+            email: null,
+            name: null,
+            subscriptionId: null,
+            attribution: {
+              metadata: { op_click: s.click.clickId, wls_tenant: "sb-refund", wls_referral_eligible: "1" },
+            },
+          },
+        ]),
+      );
+      await ingest(s.ws.id, "stripe", evt([payment(customer, { chargeIds: [chargeId] })]));
+      await ingest(
+        s.ws.id,
+        "stripe",
+        evt([{ type: "dispute", chargeId, disputeId: "dp_wls", status: "opened" }]),
+      );
+      await ingest(
+        s.ws.id,
+        "stripe",
+        evt([{ type: "dispute", chargeId, disputeId: "dp_wls", status: "won" }]),
+      );
+      const [sale] = await db().select().from(commission).where(eq(commission.partnerId, s.partner.id));
+      expect(sale?.status).toBe("held");
+      await ingest(
+        s.ws.id,
+        "stripe",
+        evt([{ type: "refund", chargeId, refundKey: "refund_wls", refunded: 10000, charged: 10000 }]),
+      );
+      const [after] = await db().select().from(commission).where(eq(commission.id, sale!.id));
+      expect(after?.status).toBe("reversed");
+    } finally {
+      delete process.env.WLS_REFERRALS_STRICT;
+    }
+  });
+
+  it("WLS test commissions cannot consume a live commission claim", async () => {
+    process.env.WLS_REFERRALS_STRICT = "true";
+    try {
+      const s = await setup({ commissionDuration: "once" });
+      const tenant = `sb-${Math.random().toString(36).slice(2)}`;
+      for (const livemode of [false, true]) {
+        const customer = `cus_${livemode}_${tenant}`;
+        await ingest(s.ws.id, "stripe", {
+          ...evt([
+            {
+              type: "checkout",
+              customerId: customer,
+              email: null,
+              name: null,
+              subscriptionId: null,
+              attribution: {
+                metadata: { op_click: s.click.clickId, wls_tenant: tenant, wls_referral_eligible: "1" },
+              },
+            },
+          ]),
+          livemode,
+        });
+        await ingest(s.ws.id, "stripe", {
+          ...evt([payment(customer, { paymentId: `pay_${customer}` })]),
+          livemode,
+        });
+      }
+      const rows = await db().select().from(commission).where(eq(commission.partnerId, s.partner.id));
+      expect(
+        rows
+          .filter((row) => row.kind === "sale")
+          .map((row) => row.test)
+          .sort(),
+      ).toEqual([false, true]);
+    } finally {
+      delete process.env.WLS_REFERRALS_STRICT;
+    }
+  });
+
+  it.skipIf(!process.env.TEST_DATABASE_URL)("serializes concurrent payments on PostgreSQL", async () => {
+    const s = await setup({ commissionDuration: "once" });
+    const customer = `cus_race_${Math.random()}`;
+    await ingest(
+      s.ws.id,
+      "stripe",
+      evt([
+        {
+          type: "customer",
+          customerId: customer,
+          email: null,
+          name: null,
+          attribution: { metadata: { op_click: s.click.clickId } },
+          createdAt: new Date(),
+        },
+      ]),
+    );
+    await Promise.all(
+      Array.from({ length: 8 }, (_, i) =>
+        ingest(s.ws.id, "stripe", evt([payment(customer, { paymentId: `in_${customer}_${i}` })])),
+      ),
+    );
+    const rows = await db().select().from(commission).where(eq(commission.partnerId, s.partner.id));
+    expect(rows.filter((row) => row.kind === "sale")).toHaveLength(1);
+    const [after] = await db().select().from(referral).where(eq(referral.externalCustomerId, customer));
+    expect(after).toMatchObject({ paidInvoices: 8, revenue: 80000 });
+  });
+
+  it.skipIf(!process.env.TEST_DATABASE_URL)(
+    "deduplicates one WLS identity across concurrent Stripe customers",
+    async () => {
+      process.env.WLS_REFERRALS_STRICT = "true";
+      try {
+        const s = await setup({ commissionDuration: "once" });
+        const tenant = `sb-${Math.random().toString(36).slice(2)}`;
+        const customers = [`cus_a_${tenant}`, `cus_b_${tenant}`];
+        for (const customerId of customers) {
+          await ingest(
+            s.ws.id,
+            "stripe",
+            evt([
+              {
+                type: "checkout",
+                customerId,
+                email: null,
+                name: null,
+                subscriptionId: null,
+                attribution: {
+                  metadata: { op_click: s.click.clickId, wls_tenant: tenant, wls_referral_eligible: "1" },
+                },
+              },
+            ]),
+          );
+        }
+        await Promise.all(
+          customers.map((customerId) =>
+            ingest(s.ws.id, "stripe", evt([payment(customerId, { paymentId: `pay_${customerId}` })])),
+          ),
+        );
+        const rows = await db().select().from(commission).where(eq(commission.partnerId, s.partner.id));
+        expect(rows.filter((row) => row.kind === "sale")).toHaveLength(1);
+      } finally {
+        delete process.env.WLS_REFERRALS_STRICT;
+      }
+    },
+  );
 
   it("ignores customers nobody referred", async () => {
     const s = await setup();
