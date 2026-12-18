@@ -532,13 +532,15 @@ async function handlePayment(
 
   const risk = scoreReferral(p, r);
   const hold =
-    risk.score >= prog.fraudHoldScore
-      ? `Risk score ${risk.score}: ${risk.reasons.join(", ") || "partner risk"}`
-      : p.status !== "approved"
-        ? `Partner is ${p.status}`
-        : r.browserLead && prog.holdBrowserLeads
-          ? "The signup was reported by the browser script and the checkout didn't carry the partner's click. Approve it once you know this customer came from the partner."
-          : null;
+    plan.duration === "once"
+      ? "Verify the customer's first paid transaction before releasing this one-time commission. Payments can arrive out of order."
+      : risk.score >= prog.fraudHoldScore
+        ? `Risk score ${risk.score}: ${risk.reasons.join(", ") || "partner risk"}`
+        : p.status !== "approved"
+          ? `Partner is ${p.status}`
+          : r.browserLead && prog.holdBrowserLeads
+            ? "The signup was reported by the browser script and the checkout didn't carry the partner's click. Approve it once you know this customer came from the partner."
+            : null;
   const [c] = await tx
     .insert(commission)
     .values({

@@ -125,9 +125,44 @@ describe("click → checkout → invoice → commission", () => {
     );
     await ingest(s.ws.id, "stripe", evt([payment(customer, { paymentId: `in_second_${customer}` })]));
     const rows = await db().select().from(commission).where(eq(commission.partnerId, s.partner.id));
-    expect(rows.filter((row) => row.kind === "sale")).toHaveLength(1);
+    const sales = rows.filter((row) => row.kind === "sale");
+    expect(sales).toHaveLength(1);
+    expect(sales[0]).toMatchObject({ status: "held" });
+    expect(sales[0]?.heldReason).toMatch(/first paid transaction/);
     const [after] = await db().select().from(referral).where(eq(referral.externalCustomerId, customer));
     expect(after).toMatchObject({ paidInvoices: 2, revenue: 20000 });
+  });
+
+  it("keeps a one-time commission held if an earlier payment arrives afterwards", async () => {
+    const s = await setup({ commissionDuration: "once" });
+    const customer = `cus_out_of_order_${Math.random()}`;
+    await ingest(
+      s.ws.id,
+      "stripe",
+      evt([
+        payment(customer, {
+          paymentId: `later_${customer}`,
+          paidAt: new Date("2026-02-01T00:00:00Z"),
+          attribution: { metadata: { op_click: s.click.clickId } },
+        }),
+      ]),
+    );
+    await ingest(
+      s.ws.id,
+      "stripe",
+      evt([
+        payment(customer, {
+          paymentId: `earlier_${customer}`,
+          paidAt: new Date("2026-01-01T00:00:00Z"),
+        }),
+      ]),
+    );
+    const sales = (await db().select().from(commission).where(eq(commission.partnerId, s.partner.id))).filter(
+      (row) => row.kind === "sale",
+    );
+    expect(sales).toHaveLength(1);
+    expect(sales[0]?.status).toBe("held");
+    expect(sales[0]?.heldReason).toMatch(/first paid transaction/);
   });
 
   it.skipIf(!process.env.TEST_DATABASE_URL)("serializes concurrent payments on PostgreSQL", async () => {
