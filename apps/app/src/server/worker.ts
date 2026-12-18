@@ -19,7 +19,7 @@ import { warnUsage } from "./billing-plans";
 import { evaluateBounties, evaluateTiers, settleEndedCampaigns } from "./campaigns";
 import { db } from "./db";
 import { demoOn } from "./demo";
-import { programSender, sendNotice, sendReport } from "./email";
+import { programSender, sendMail, sendNotice, sendReport } from "./email";
 import { env } from "./env";
 import { deliver, emitEvent } from "./events";
 import { enqueueProgramRescore, rescorePartner } from "./fraud-run";
@@ -32,6 +32,7 @@ import { pruneRateLimits } from "./ratelimit";
 import { codeUrl, programUrl } from "./ref-link";
 import { importStripe } from "./stripe-service";
 import { unsubscribeUrl } from "./unsubscribe";
+import { wlsApprovalMail } from "./wls-approval-mail";
 
 const portal = (p: Parameters<typeof programUrl>[0], path = "") => programUrl(p, `/portal${path}`);
 
@@ -119,7 +120,23 @@ export function registerJobs() {
     if (!row) return;
     // the owner hears about each new sale once; a release later only tells the partner
     // ponytail: one email per sale, add a per-member opt-out when a busy program asks for one
-    if (row.c.kind !== "override" && !p.released) {
+    if (
+      process.env.WLS_REFERRALS_STRICT === "true" &&
+      row.c.kind === "sale" &&
+      row.c.status === "held" &&
+      !p.released &&
+      !row.c.test
+    ) {
+      const recipient = process.env.WLS_REFERRALS_APPROVAL_EMAIL;
+      if (!recipient) throw new Error("WLS_REFERRALS_APPROVAL_EMAIL is required");
+      const reviewUrl = new URL(
+        `/app/${encodeURIComponent(row.prog.id)}/commissions`,
+        env.APP_URL,
+      ).toString();
+      const mail = wlsApprovalMail(formatMoney(row.c.amount, row.c.currency), row.pt.name, reviewUrl);
+      const sent = await sendMail({ to: recipient, ...mail, programId: row.prog.id, account: true });
+      if (!sent.delivered) throw new Error("WLS referral approval notice was not delivered");
+    } else if (process.env.WLS_REFERRALS_STRICT !== "true" && row.c.kind !== "override" && !p.released) {
       const held = row.c.status === "held";
       const money = formatMoney(row.c.amount, row.c.currency);
       for (const to of await teamEmails(row.prog.workspaceId)) {

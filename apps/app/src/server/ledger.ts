@@ -6,6 +6,7 @@ import { type Actor, audit } from "./audit";
 import { type AppDb, db, type Tx } from "./db";
 import { holdBounties, releaseBounties, reverseFor } from "./ingest";
 import { enqueue } from "./jobs";
+import { requireWlsHumanApproval } from "./wls-human-approval";
 
 export const SUB_HELD = "Sub-partner commission held";
 
@@ -173,6 +174,7 @@ export async function holdCommissions(programId: string, ids: string[], reason: 
 
 /** Releases held commissions: back to pending if still inside the hold window, else approved. */
 export async function releaseCommissions(programId: string, ids: string[], actor: Actor) {
+  await requireWlsHumanApproval(programId, actor);
   const now = new Date();
   const rows = await db()
     .update(commission)
@@ -214,6 +216,7 @@ export async function releaseCommissions(programId: string, ids: string[], actor
 
 /** Founder approves early (skips the rest of the hold period). */
 export async function approveCommissions(programId: string, ids: string[], actor: Actor) {
+  await requireWlsHumanApproval(programId, actor);
   const rows = await db()
     .update(commission)
     .set({ status: "approved", heldReason: null, updatedAt: new Date() })
