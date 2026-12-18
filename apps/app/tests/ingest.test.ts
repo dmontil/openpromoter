@@ -169,7 +169,12 @@ describe("click → checkout → invoice → commission", () => {
     process.env.WLS_REFERRALS_STRICT = "true";
     try {
       // Even if a program was configured with recurring commissions, WLS pays once.
-      const s = await setup({ commissionDuration: "lifetime" });
+      const s = await setup({
+        commissionDuration: "lifetime",
+        commissionType: "fixed",
+        commissionValue: 3000,
+        leadCommission: 500,
+      });
       const tenant = `sb-${Math.random().toString(36).slice(2)}`;
       for (const customer of [`cus_first_${tenant}`, `cus_second_${tenant}`]) {
         await ingest(
@@ -191,9 +196,11 @@ describe("click → checkout → invoice → commission", () => {
         await ingest(s.ws.id, "stripe", evt([payment(customer, { paymentId: `pay_${customer}` })]));
       }
       const rows = await db().select().from(commission).where(eq(commission.partnerId, s.partner.id));
+      expect(rows).toHaveLength(1);
       const sales = rows.filter((row) => row.kind === "sale");
       expect(sales).toHaveLength(1);
       expect(sales[0]?.status).toBe("held");
+      expect(sales[0]?.amount).toBe(1000);
     } finally {
       delete process.env.WLS_REFERRALS_STRICT;
     }

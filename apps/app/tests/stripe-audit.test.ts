@@ -66,7 +66,8 @@ describe("event order", () => {
           id: `in_${customer}`,
           customer,
           currency: "eur",
-          amount_paid: 900,
+          amount_paid: 1210,
+          total_taxes: [{ amount: 210 }],
           payment_intent: `pi_${customer}`,
           created: 1_800_000_000,
           lines: { data: [] },
@@ -90,6 +91,7 @@ describe("event order", () => {
       const rows = await sales(s.program.id);
       expect(rows).toHaveLength(1);
       expect(rows[0]?.status).toBe("held");
+      expect(rows[0]?.amount).toBe(100);
       expect(rows[0]?.sourceKey).toBe(`stripe:in_${customer}`);
     } finally {
       delete process.env.WLS_REFERRALS_STRICT;

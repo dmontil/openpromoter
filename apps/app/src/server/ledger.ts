@@ -72,7 +72,15 @@ async function confirmSales(rows: (typeof commission.$inferSelect)[]) {
   // milestones and tiers leave held sales out, so a released sale may now earn one
   await Promise.all(
     [...new Map(sales.map((x) => [x.partnerId, x])).values()].flatMap((s) => [
-      enqueue("campaigns.evaluate", { programId: s.programId, partnerId: s.partnerId, trigger: "sale" }),
+      ...(process.env.WLS_REFERRALS_STRICT === "true"
+        ? []
+        : [
+            enqueue("campaigns.evaluate", {
+              programId: s.programId,
+              partnerId: s.partnerId,
+              trigger: "sale",
+            }),
+          ]),
       enqueue("tiers.evaluate", { programId: s.programId, partnerId: s.partnerId }),
     ]),
   );

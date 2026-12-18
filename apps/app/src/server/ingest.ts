@@ -367,7 +367,7 @@ export async function afterNewReferral(
       })
       .onConflictDoNothing();
   }
-  if (prog.leadCommission > 0 && p.status === "approved") {
+  if (process.env.WLS_REFERRALS_STRICT !== "true" && prog.leadCommission > 0 && p.status === "approved") {
     await tx
       .insert(commission)
       .values({
@@ -394,12 +394,14 @@ export async function afterNewReferral(
       .onConflictDoNothing();
   }
   await tx.update(partner).set({ lastActiveAt: new Date() }).where(eq(partner.id, p.id));
-  await enqueue(
-    "campaigns.evaluate",
-    { programId: prog.id, partnerId: p.id, trigger: "signup", held: !!opts.browser },
-    {},
-    tx,
-  );
+  if (process.env.WLS_REFERRALS_STRICT !== "true") {
+    await enqueue(
+      "campaigns.evaluate",
+      { programId: prog.id, partnerId: p.id, trigger: "signup", held: !!opts.browser },
+      {},
+      tx,
+    );
+  }
   await enqueue(
     "events.emit",
     {
@@ -560,6 +562,8 @@ async function handlePayment(
   const inProgram = Math.round(ev.amount * (rate ?? 1));
   const plan = resolvePlan(prog, group, p.commissionOverride, productRateFor(prog.productRates, ev));
   if (process.env.WLS_REFERRALS_STRICT === "true") {
+    plan.type = "percent";
+    plan.value = 1000;
     plan.duration = "once";
     plan.after = null;
   }
@@ -575,7 +579,7 @@ async function handlePayment(
       firstPaidAt: r.convertedAt,
       priorPayments: r.paidInvoices,
     },
-    campaigns,
+    process.env.WLS_REFERRALS_STRICT === "true" ? [] : campaigns,
     p.groupId,
   );
 
@@ -605,7 +609,7 @@ async function handlePayment(
   const risk = scoreReferral(p, r);
   const hold =
     plan.duration === "once"
-      ? "Verify the customer's first paid transaction before releasing this one-time commission. Payments can arrive out of order."
+      ? "Verify the customer's first paid transaction and tax before releasing this one-time commission. Payments can arrive out of order."
       : risk.score >= prog.fraudHoldScore
         ? `Risk score ${risk.score}: ${risk.reasons.join(", ") || "partner risk"}`
         : p.status !== "approved"
@@ -655,17 +659,19 @@ async function handlePayment(
     );
   await addChargeAliases(tx, c, [...ev.chargeIds.slice(1), ...early.map((l) => l.chargeId)]);
   await tx.update(partner).set({ lastActiveAt: new Date() }).where(eq(partner.id, p.id));
-  await enqueue(
-    "campaigns.evaluate",
-    {
-      programId: prog.id,
-      partnerId: p.id,
-      trigger: r.paidInvoices === 0 ? "first_sale" : "sale",
-      saleId: c.id,
-    },
-    {},
-    tx,
-  );
+  if (process.env.WLS_REFERRALS_STRICT !== "true") {
+    await enqueue(
+      "campaigns.evaluate",
+      {
+        programId: prog.id,
+        partnerId: p.id,
+        trigger: r.paidInvoices === 0 ? "first_sale" : "sale",
+        saleId: c.id,
+      },
+      {},
+      tx,
+    );
+  }
   await enqueue("tiers.evaluate", { programId: prog.id, partnerId: p.id }, {}, tx);
   await enqueue(
     "events.emit",
@@ -685,7 +691,7 @@ async function handlePayment(
     tx,
   );
   await enqueue("notify.commission", { commissionId: c.id }, {}, tx);
-  const ov = await bookOverride(tx, prog, p, r, c);
+  const ov = process.env.WLS_REFERRALS_STRICT === "true" ? null : await bookOverride(tx, prog, p, r, c);
   // a refund or dispute that came in before this payment applies now
   const late = await replayChargeEvents(tx, provider, programs, [
     c.externalChargeId ?? "",
