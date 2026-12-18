@@ -182,7 +182,9 @@ describe("click → checkout → invoice → commission", () => {
               email: null,
               name: null,
               subscriptionId: null,
-              attribution: { metadata: { op_click: s.click.clickId, wls_tenant: tenant } },
+              attribution: {
+                metadata: { op_click: s.click.clickId, wls_tenant: tenant, wls_referral_eligible: "1" },
+              },
             },
           ]),
         );
@@ -214,12 +216,46 @@ describe("click → checkout → invoice → commission", () => {
             email: null,
             name: null,
             subscriptionId: null,
-            attribution: { metadata: { op_click: s.click.clickId, wls_tenant: "sb-test-identity" } },
+            attribution: {
+              metadata: {
+                op_click: s.click.clickId,
+                wls_tenant: "sb-test-identity",
+                wls_referral_eligible: "1",
+              },
+            },
           },
         ]),
       );
       const rows = await db().select().from(commission).where(eq(commission.partnerId, s.partner.id));
       expect(rows.filter((row) => row.kind === "sale")).toHaveLength(1);
+    } finally {
+      delete process.env.WLS_REFERRALS_STRICT;
+    }
+  });
+
+  it("WLS strict mode cannot attribute a checkout without the eligibility marker", async () => {
+    process.env.WLS_REFERRALS_STRICT = "true";
+    try {
+      const s = await setup({ commissionDuration: "once" });
+      const customer = `cus_existing_${Math.random()}`;
+      await ingest(
+        s.ws.id,
+        "stripe",
+        evt([
+          {
+            type: "checkout",
+            customerId: customer,
+            email: null,
+            name: null,
+            subscriptionId: null,
+            attribution: { metadata: { op_click: s.click.clickId, wls_tenant: "sb-existing" } },
+          },
+        ]),
+      );
+      const result = await ingest(s.ws.id, "stripe", evt([payment(customer)]));
+      expect(result.effects).toEqual(["no WLS identity yet; kept for two days"]);
+      const rows = await db().select().from(commission).where(eq(commission.partnerId, s.partner.id));
+      expect(rows).toHaveLength(0);
     } finally {
       delete process.env.WLS_REFERRALS_STRICT;
     }
@@ -240,7 +276,9 @@ describe("click → checkout → invoice → commission", () => {
               email: null,
               name: null,
               subscriptionId: null,
-              attribution: { metadata: { op_click: s.click.clickId, wls_tenant: tenant } },
+              attribution: {
+                metadata: { op_click: s.click.clickId, wls_tenant: tenant, wls_referral_eligible: "1" },
+              },
             },
           ]),
           livemode,
@@ -309,7 +347,9 @@ describe("click → checkout → invoice → commission", () => {
                 email: null,
                 name: null,
                 subscriptionId: null,
-                attribution: { metadata: { op_click: s.click.clickId, wls_tenant: tenant } },
+                attribution: {
+                  metadata: { op_click: s.click.clickId, wls_tenant: tenant, wls_referral_eligible: "1" },
+                },
               },
             ]),
           );

@@ -426,7 +426,11 @@ async function wlsIdentity(
   test: boolean,
 ): Promise<string | null> {
   const tenantId = attribution.metadata?.wls_tenant;
-  if (tenantId && /^sb-[A-Za-z0-9_-]{1,125}$/.test(tenantId)) {
+  if (
+    attribution.metadata?.wls_referral_eligible === "1" &&
+    tenantId &&
+    /^sb-[A-Za-z0-9_-]{1,125}$/.test(tenantId)
+  ) {
     await tx
       .insert(wlsCustomerIdentity)
       .values({ workspaceId, provider, customerId, tenantId, test })
